@@ -31,7 +31,7 @@ jobs:
 
       - name: Generate test report
         if: always()
-        uses: dorny/test-reporter@ab50174d2cce6a041bb0a86aa99d11858f914df9 # v1
+        uses: dorny/test-reporter@a49bbc60f4a8d81cf3800a2307b345f7b841c22a # v1
         with:
           name: Test Results
           path: library/build/test-results/test*/*.xml
