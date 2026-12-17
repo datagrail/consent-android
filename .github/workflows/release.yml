@@ -23,7 +23,18 @@ jobs:
       - name: Read version from build.gradle.kts
         id: version
         run: |
-          VERSION=$(grep -oP 'coordinates\("io\.datagrail",\s*"consent",\s*"\K[^"]+' library/build.gradle.kts)
+          set -euo pipefail
+          FILE=library/build.gradle.kts
+          VERSION=$(sed -nE 's/^[[:space:]]*val[[:space:]]+libraryVersion[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$FILE" | head -n1)
+          if [ -z "$VERSION" ]; then
+            # Older form: version as a literal inside coordinates(...)
+            VERSION=$(sed -nE 's/.*coordinates\("io\.datagrail",[[:space:]]*"consent",[[:space:]]*"([^"]+)".*/\1/p' "$FILE" | head -n1)
+          fi
+          if [ -z "$VERSION" ]; then
+            echo "::error file=$FILE::No version found. Expected 'val libraryVersion = \"X.Y.Z\"' or a literal version in coordinates(...)."
+            exit 1
+          fi
+          echo "Release version: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Check if tag exists
