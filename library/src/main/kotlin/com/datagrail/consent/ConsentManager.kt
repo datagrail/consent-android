@@ -527,8 +527,9 @@ internal class ConsentManager(
             // flag over a newer CCPA choice made elsewhere (lucasv-dg, #74). Only a pending local CCPA
             // choice keeps the local flag.
             if (!keepsLocalCcpa && readsBoundOrUnbound && config.universalConsent?.syncOptout == true) {
-                // Adopted with the record's time, as a category adopt is, so the next toggle here is
-                // stamped strictly after it (a tie keeps an opt-out).
+                // Adopted with the record's `updated_at` ([recordDecisionTs]), not the category time a
+                // category adopt uses: the record has no CCPA time of its own, and `updated_at` bounds
+                // it. So the next toggle here is stamped strictly after it (a tie keeps an opt-out).
                 storage.saveCcpaChoice(record.ccpaOptout, recordDecisionTs(record))
             }
         }
@@ -673,12 +674,15 @@ internal class ConsentManager(
      *   restart too, and a signal-suppressed view is never written back. After a local change the
      *   stored choice is written through, but over a found record with a choice only when that change
      *   was made strictly AFTER the record's latest category decision (`decision_ts_by_category`,
-     *   TRUST-3364; its `updated_at` from an older edge, TRUST-3224). A local change that is not newer, or whose time is unknown (stored before the SDK
-     *   recorded decision times), is a stale copy, e.g. the user revoked on another device since this
-     *   one last synced: the record is adopted instead, so a stale device never undoes a newer
-     *   revocation. On a miss only an explicit local choice is written; config defaults are never seeded.
+     *   TRUST-3364; its `updated_at` from an older edge, TRUST-3224). A local change that is not
+     *   newer, or whose time is unknown (stored before the SDK recorded decision times), is a stale
+     *   copy, e.g. the user revoked on another device since this one last synced: the record is
+     *   adopted instead, so a stale device never undoes a newer revocation. On a miss only an
+     *   explicit local choice is written; config defaults are never seeded.
      * Every write of the device's own choice carries `decision_ts` = when the user made it (see
-     *   [DecisionTime]); an adopt records the record's time as the local choice's.
+     *   [DecisionTime]); an adopt records the record's time as the local choice's: its latest
+     *   category time for the categories ([categoryDecisionTs]), its `updated_at` for the CCPA flag
+     *   ([recordDecisionTs]).
      * "Nothing written" still returns normally. The SDK cannot tell whether a pre-login choice was
      * made by the person now logging in or a previous user of a shared device (an explicit choice
      * on an unbound device is attached on a no-record login by design), does no heuristic
@@ -924,8 +928,9 @@ internal class ConsentManager(
                             // value is dropped exactly like the categories (with the gate off the
                             // record holds false, the same neutral clearUserIdentifier() leaves). Only
                             // a RE-SYNC adopt is gated (see rehydrate).
-                            // With the record's time, as a re-sync adopt, so the next toggle here is
-                            // stamped strictly after it (a tie keeps an opt-out).
+                            // With the record's `updated_at` ([recordDecisionTs]), as a re-sync CCPA
+                            // adopt (not the categories' time), so the next toggle here is stamped
+                            // strictly after it (a tie keeps an opt-out).
                             storage.saveCcpaChoice(record.ccpaOptout, recordDecisionTs(record))
                         } else if (boundToOther) {
                             // The previous identity's flag must not carry over to this one, whatever
