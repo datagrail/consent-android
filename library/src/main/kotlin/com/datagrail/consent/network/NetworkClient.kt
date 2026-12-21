@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 import kotlin.math.pow
 import kotlin.random.Random
 
@@ -50,6 +51,9 @@ class NetworkClient {
                 }
 
                 val connection = parsedUrl.openConnection() as HttpURLConnection
+                if (connection is HttpsURLConnection) {
+                    connection.sslSocketFactory = DistrustedSpki.socketFactory
+                }
 
                 connection.requestMethod = method.value
                 connection.connectTimeout = 30000

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- SDK HTTPS requests now reject any certificate chain that uses one of the eight compromised eMudhra intermediate CA keys (EM DV/OV/EV TLS CA - G3B/G3C, EM OV CS CA - G3B/G3C, including their Sectigo cross-signs) or emSign Root TLS CA - G3, even when the device trust store still trusts them. Android does no revocation checking, so unpatched devices otherwise accept forged certificates for any host. The check matches the SHA-256 of each certificate's SubjectPublicKeyInfo, runs during the TLS handshake after the platform's own validation (the host app's network security config still applies), and fails the request with `NetworkError` (TRUST-3285)
+
 ### Fixed
 
 - Config fetch no longer retries definite 4xx responses; 408 and 429 still retry (TRUST-2744)
