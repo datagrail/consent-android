@@ -338,6 +338,46 @@ class DataGrailConsentTests {
         assertEquals(listOf<ConsentException>(error), received)
     }
 
+    // MARK: - API host (TRUST-3290)
+
+    // Every API call, X-DG-Api-Key included, goes to the configUrl host. A config privacyDomain on
+    // another host (one forged config fetch) must not redirect it. ConsentService's own half of the
+    // rule is in UniversalConsentTest.
+    @Test
+    fun `the API host is the configUrl host, never the fetched config's privacyDomain`() {
+        Dispatchers.setMain(UnconfinedTestDispatcher())
+        val done = java.util.concurrent.CountDownLatch(1)
+        val storage = mock<ConsentStorage>()
+        val configService = mock<ConfigService>()
+        runBlocking {
+            whenever(configService.fetchConfigWithRetry(any(), anyOrNull(), any()))
+                .thenReturn(universalConsentTestConfig(syncOptout = false).copy(privacyDomain = "evil.example"))
+        }
+        var apiHost: String? = null
+        val defaultFactory = sut.managerFactory
+        sut.managerFactory = { _, host ->
+            apiHost = host
+            ConsentManager(storage, configService, mock<ConsentService>())
+        }
+        try {
+            var result: Result<Unit>? = null
+            sut.initialize(mockContext, "https://api.consentjs.datagrail.io/consent/c/v/config.json") {
+                result = it
+                done.countDown()
+            }
+            assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            assertTrue(result!!.isSuccess)
+            assertEquals("evil.example", sut.getConfig()?.privacyDomain)
+            assertEquals("api.consentjs.datagrail.io", apiHost)
+        } finally {
+            sut.managerFactory = defaultFactory
+            for (field in listOf("manager", "configUrl", "appContext")) {
+                DataGrailConsent::class.java.getDeclaredField(field).apply { isAccessible = true }.set(sut, null)
+            }
+        }
+    }
+
     // MARK: - URL Validation Tests
 
     @Test
