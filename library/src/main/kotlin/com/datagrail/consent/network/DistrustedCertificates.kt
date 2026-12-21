@@ -74,15 +74,29 @@ internal object DistrustedSpki {
     }
 }
 
-/** API 23: there is no network security config, so the hostname is not needed. Checks the served chain. */
+/**
+ * Runs the platform check and returns the chain the platform built and trusted. The built chain can hold
+ * a CA the server did not send: the platform also uses CAs from its store and, on some versions, an
+ * index of intermediates it saw on earlier connections.
+ */
+internal typealias ChainBuilder = (chain: Array<X509Certificate>, authType: String, host: String?) -> List<X509Certificate>
+
+internal fun platformChainBuilder(platform: X509TrustManager): ChainBuilder {
+    val extensions = X509TrustManagerExtensions(platform)
+    return { chain, authType, host -> extensions.checkServerTrusted(chain, authType, host).orEmpty() }
+}
+
+/** API 23: there is no network security config, so no hostname is given (null skips only pin checks). */
 @SuppressLint("CustomX509TrustManager")
-internal class DistrustingTrustManager(private val platform: X509TrustManager) : X509TrustManager {
+internal class DistrustingTrustManager(
+    private val platform: X509TrustManager,
+    private val buildChain: ChainBuilder = platformChainBuilder(platform),
+) : X509TrustManager {
     override fun checkServerTrusted(
         chain: Array<X509Certificate>,
         authType: String,
     ) {
-        platform.checkServerTrusted(chain, authType)
-        DistrustedSpki.check(chain.asList())
+        DistrustedSpki.check(chain.asList() + buildChain(chain, authType, null))
     }
 
     override fun checkClientTrusted(
@@ -99,9 +113,10 @@ internal class DistrustingTrustManager(private val platform: X509TrustManager) :
  */
 @SuppressLint("CustomX509TrustManager")
 @RequiresApi(Build.VERSION_CODES.N)
-internal class DistrustingExtendedTrustManager(private val platform: X509TrustManager) : X509ExtendedTrustManager() {
-    private val extensions by lazy { X509TrustManagerExtensions(platform) }
-
+internal class DistrustingExtendedTrustManager(
+    private val platform: X509TrustManager,
+    private val buildChain: ChainBuilder = platformChainBuilder(platform),
+) : X509ExtendedTrustManager() {
     override fun checkServerTrusted(
         chain: Array<X509Certificate>,
         authType: String,
@@ -126,7 +141,7 @@ internal class DistrustingExtendedTrustManager(private val platform: X509TrustMa
     ) {
         val built =
             if (host != null) {
-                extensions.checkServerTrusted(chain, authType, host).orEmpty()
+                buildChain(chain, authType, host)
             } else {
                 platform.checkServerTrusted(chain, authType)
                 emptyList()
