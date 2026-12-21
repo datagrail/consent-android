@@ -543,6 +543,42 @@ class UniversalConsentTest {
             assertFalse("ccpa_optout is omitted with the gate off", body.contains("ccpa_optout"))
         }
 
+    // TRUST-3290: the host comes from the configUrl (given to ConsentService at init), never from
+    // the fetched config, so a forged privacyDomain cannot redirect X-DG-Api-Key traffic.
+    @Test
+    fun `API-key requests go to the init host, not to the config's privacyDomain`() =
+        runTest {
+            // The read gets a miss, the write an empty 200.
+            whenever(mockNetworkClient.request(any(), any(), anyOrNull(), anyOrNull()))
+                .thenReturn("""{"status":"not_found"}""", "")
+            val config =
+                ConsentServiceSecurityTest.createTestConfig().copy(
+                    consentProjectId = "proj_abc123",
+                    privacyDomain = "evil.example",
+                )
+
+            service.getUniversalConsent(config, "user@example.com", "dg_live_key")
+            service.saveUniversalConsent(
+                config = config,
+                identifier = "user@example.com",
+                preferences = UniversalConsentPreferences(),
+                apiKey = "dg_live_key",
+                ccpaOptout = false,
+                getSignature = { UniversalConsentSignature("sig", "key-1") },
+            )
+
+            val urls = argumentCaptor<String>()
+            val headers = argumentCaptor<Map<String, String>>()
+            verify(mockNetworkClient, times(2)).request(urls.capture(), any(), anyOrNull(), headers.capture())
+            urls.allValues.forEach { url ->
+                assertTrue(
+                    "$url left the init host",
+                    url.startsWith("https://consent.example.com/universal_consent"),
+                )
+            }
+            headers.allValues.forEach { assertEquals("dg_live_key", it["X-DG-Api-Key"]) }
+        }
+
     @Test
     fun `signed POST carries X-DG-Api-Key alongside the signature headers`() =
         runTest {
