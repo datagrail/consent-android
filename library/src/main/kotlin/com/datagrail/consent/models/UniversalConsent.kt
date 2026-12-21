@@ -2,6 +2,10 @@ package com.datagrail.consent.models
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
 import java.util.GregorianCalendar
 import java.util.TimeZone
 
@@ -133,6 +137,10 @@ data class UniversalConsentRecord(
     val configVersion: String? = null,
     @SerialName("updated_at")
     val updatedAt: String? = null,
+    // Each stored category's decision time, unix seconds (TRUST-3226); absent from an older edge.
+    // Kept as raw JSON so a malformed value never fails the whole read (see DecisionTime.ofCategories).
+    @SerialName("decision_ts_by_category")
+    val decisionTsByCategory: JsonElement? = null,
     // Raw IAB signals — passed through by the server, reconciled by the client.
     val gpc: Boolean = false,
     @SerialName("tcf_string")
@@ -201,7 +209,8 @@ object SignalReconciliation {
  * time instead would let a stale device's re-sync out-rank a newer revocation made on another device
  * (sign-off scenario P0-06), so the SDK records the real time of every choice next to it, sends it
  * as the write's `decision_ts`, and on a re-sync writes a local change through only when it is
- * strictly newer than the record's `updated_at` (the latest decision across all its categories).
+ * strictly newer than the record's latest category decision ([ofCategories], TRUST-3364; its
+ * `updated_at` from an older edge).
  *
  * Clock skew: decision times from different devices are compared as-is. The monotonic [next] is the
  * only protection, so skew between devices (up to roughly the edge's own 300 s clamp) can still
@@ -270,5 +279,31 @@ internal object DecisionTime {
                 sign * (zone.substring(1, 3).toLong() * 3600 + zone.substring(4, 6).toLong() * 60)
             }
         return (utcSeconds - offsetSeconds).takeIf { it >= 0 }
+    }
+
+    /** Far past any real decision time (year 33658), well inside Long. */
+    private const val MAX_CATEGORY_SECONDS = 1e15
+
+    /**
+     * When [record]'s categories were last decided, as unix seconds (TRUST-3364): the latest
+     * `decision_ts_by_category` time over the categories the record carries. A CCPA-only write moves
+     * `updated_at` but no category's time, so this is what a re-sync compares a local category choice
+     * against, and what an adopted copy is stamped with. Falls back to the record's `updated_at`
+     * ([ofRecord]) when the map is absent (an older edge) or not an object, the record carries no
+     * category, or any category has no usable number in it.
+     */
+    fun ofCategories(record: UniversalConsentRecord): Long? {
+        val fallback = ofRecord(record.updatedAt)
+        val byCategory = record.decisionTsByCategory as? JsonObject ?: return fallback
+        val keys = record.consentPreferences?.cookieOptions?.keys.orEmpty()
+        if (keys.isEmpty()) return fallback
+        return keys.maxOf { key ->
+            val value = byCategory[key] as? JsonPrimitive
+            // An absurd time (beyond MAX_CATEGORY_SECONDS) would out-rank every later choice, so it
+            // counts as unusable too.
+            val seconds = value?.takeIf { !it.isString }?.doubleOrNull
+            if (seconds == null || !seconds.isFinite() || seconds < 0 || seconds >= MAX_CATEGORY_SECONDS) return fallback
+            seconds.toLong()
+        }
     }
 }

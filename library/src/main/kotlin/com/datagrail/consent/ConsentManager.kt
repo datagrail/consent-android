@@ -527,8 +527,9 @@ internal class ConsentManager(
             // flag over a newer CCPA choice made elsewhere (lucasv-dg, #74). Only a pending local CCPA
             // choice keeps the local flag.
             if (!keepsLocalCcpa && readsBoundOrUnbound && config.universalConsent?.syncOptout == true) {
-                // Adopted with the record's time, as a category adopt is, so the next toggle here is
-                // stamped strictly after it (a tie keeps an opt-out).
+                // Adopted with the record's `updated_at` ([recordDecisionTs]), not the category time a
+                // category adopt uses: the record has no CCPA time of its own, and `updated_at` bounds
+                // it. So the next toggle here is stamped strictly after it (a tie keeps an opt-out).
                 storage.saveCcpaChoice(record.ccpaOptout, recordDecisionTs(record))
             }
         }
@@ -554,7 +555,7 @@ internal class ConsentManager(
         val saveRevision =
             synchronized(localChoiceLock) {
                 // The adopted choice was made when the record says, not now (TRUST-3224).
-                storage.savePreferences(effective, recordDecisionTs(record))
+                storage.savePreferences(effective, categoryDecisionTs(record))
                 // Stamp the version of the config snapshot this request was validated against — not a
                 // fresh read of currentConfig, which a concurrent loadConfig() could have swapped while
                 // the network GET was suspended. This marks the rehydrated consent as current for the
@@ -672,13 +673,16 @@ internal class ConsentManager(
      *   beat a newer one another device made. That state is persisted, so this holds after a process
      *   restart too, and a signal-suppressed view is never written back. After a local change the
      *   stored choice is written through, but over a found record with a choice only when that change
-     *   was made strictly AFTER the record's `updated_at` (its latest decision across all categories,
-     *   TRUST-3224). A local change that is not newer, or whose time is unknown (stored before the SDK
-     *   recorded decision times), is a stale copy, e.g. the user revoked on another device since this
-     *   one last synced: the record is adopted instead, so a stale device never undoes a newer
-     *   revocation. On a miss only an explicit local choice is written; config defaults are never seeded.
+     *   was made strictly AFTER the record's latest category decision (`decision_ts_by_category`,
+     *   TRUST-3364; its `updated_at` from an older edge, TRUST-3224). A local change that is not
+     *   newer, or whose time is unknown (stored before the SDK recorded decision times), is a stale
+     *   copy, e.g. the user revoked on another device since this one last synced: the record is
+     *   adopted instead, so a stale device never undoes a newer revocation. On a miss only an
+     *   explicit local choice is written; config defaults are never seeded.
      * Every write of the device's own choice carries `decision_ts` = when the user made it (see
-     *   [DecisionTime]); an adopt records the record's time as the local choice's.
+     *   [DecisionTime]); an adopt records the record's time as the local choice's: its latest
+     *   category time for the categories ([categoryDecisionTs]), its `updated_at` for the CCPA flag
+     *   ([recordDecisionTs]).
      * "Nothing written" still returns normally. The SDK cannot tell whether a pre-login choice was
      * made by the person now logging in or a previous user of a shared device (an explicit choice
      * on an unbound device is attached on a no-record login by design), does no heuristic
@@ -841,7 +845,10 @@ internal class ConsentManager(
                         // than the record's older view.
                         keepsLocal = { record ->
                             resyncChoice != null &&
-                                (record.consentPreferences == null || isNewerThanRecord(localDecisionTs, record))
+                                (
+                                    record.consentPreferences == null ||
+                                        isNewerThanRecord(localDecisionTs, record, config)
+                                )
                         },
                         opGeneration = opGeneration,
                         ccpaRevision = ccpaRevisionAtEntry,
@@ -921,8 +928,9 @@ internal class ConsentManager(
                             // value is dropped exactly like the categories (with the gate off the
                             // record holds false, the same neutral clearUserIdentifier() leaves). Only
                             // a RE-SYNC adopt is gated (see rehydrate).
-                            // With the record's time, as a re-sync adopt, so the next toggle here is
-                            // stamped strictly after it (a tie keeps an opt-out).
+                            // With the record's `updated_at` ([recordDecisionTs]), as a re-sync CCPA
+                            // adopt (not the categories' time), so the next toggle here is stamped
+                            // strictly after it (a tie keeps an opt-out).
                             storage.saveCcpaChoice(record.ccpaOptout, recordDecisionTs(record))
                         } else if (boundToOther) {
                             // The previous identity's flag must not carry over to this one, whatever
@@ -1167,7 +1175,7 @@ internal class ConsentManager(
                 isCustomised = true,
                 cookieOptions = reconciled.map { (gtmKey, isEnabled) -> CategoryConsent(gtmKey, isEnabled) },
             ),
-            recordDecisionTs(record),
+            categoryDecisionTs(record),
         )
         storage.saveConfigVersion(config.version)
     }
@@ -1190,27 +1198,45 @@ internal class ConsentManager(
     private fun storedCcpaDecisionTs(): Long? = DecisionTime.stored(storage.loadCcpaDecisionTs(), nowSeconds())
 
     /**
-     * The decision time an adopt of [record]'s choice is stored with: the record's `updated_at`, or
-     * unknown (null) when it has no usable one. Never "now", which would let this device's next
+     * The decision time an adopt of [record]'s CCPA flag is stored with, and the bound a pending
+     * CCPA choice is checked against: the record's `updated_at`, or unknown (null) when it has no
+     * usable one. Never "now", which would let this device's next
      * re-sync out-rank a newer choice made elsewhere.
      */
     private fun recordDecisionTs(record: UniversalConsentRecord): Long? = DecisionTime.ofRecord(record.updatedAt)
 
     /**
+     * The decision time an adopt of [record]'s categories is stored with, and what a re-sync compares
+     * a local category choice against: the latest of its category times (TRUST-3364), else its
+     * `updated_at` (see [DecisionTime.ofCategories]). Not `updated_at` alone, which a CCPA-only write
+     * moves: an adopted copy stamped with it could out-rank a newer category change made elsewhere.
+     */
+    private fun categoryDecisionTs(record: UniversalConsentRecord): Long? = DecisionTime.ofCategories(record)
+
+    /**
      * Whether a local choice made at [localDecisionTs] is strictly newer than [record]'s latest
-     * decision. `updated_at` is the latest decision_ts across ALL the record's registers, categories
-     * and record-level fields such as ccpa_optout alike (the GET exposes no per-category times,
-     * TRUST-3226), so this is conservative: it never lets a stale copy win, but it can drop a newer
-     * local change in one category when anything else on the record is newer still (a CCPA-only
-     * write from another device included). An unknown local time, a record without a usable `updated_at`, and a same-second
-     * tie are all "not newer": the revocation-safe default is to adopt.
+     * category decision ([categoryDecisionTs], TRUST-3364), which a CCPA-only write does not move.
+     * With no per-category times (an older edge) that is `updated_at`, the latest decision_ts across
+     * ALL the record's registers: conservative, it never lets a stale copy win. Known limit: a local
+     * change in one category is still dropped when another category on the record is newer still.
+     * An unknown local time, a record without a usable time, and a same-second tie are all
+     * "not newer": the revocation-safe default is to adopt.
      */
     private fun isNewerThanRecord(
         localDecisionTs: Long?,
         record: UniversalConsentRecord,
+        config: ConsentConfig,
     ): Boolean {
         val local = localDecisionTs ?: return false
-        return recordDecisionTs(record)?.let { local > it } == true
+        if (categoryDecisionTs(record)?.let { local > it } != true) return false
+        // A pending CCPA choice rides the write-through at the categories' time. Older than the
+        // record's own CCPA decision, the edge would keep the record's flag while the pending marker
+        // clears, and the next re-sync would adopt it over the user's choice. So with one pending the
+        // change must also be newer than `updated_at`, the old bound (TRUST-3364 review).
+        // shortcut: such a change is adopted over, as before TRUST-3364; send the pending choice in
+        // its own CCPA-only write instead if that case matters.
+        val ridesPendingCcpa = syncsCcpaOptout(config) && storage.loadCcpaWritePending()
+        return !ridesPendingCcpa || recordDecisionTs(record)?.let { local > it } == true
     }
 
     /**

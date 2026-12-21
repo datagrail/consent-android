@@ -6,6 +6,9 @@ import com.datagrail.consent.network.ConsentService
 import com.datagrail.consent.storage.ConsentStorage
 import com.datagrail.consent.storage.UniversalConsentSyncState
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -352,6 +355,121 @@ class UniversalConsentDecisionTimeTests {
             assertEquals("the CCPA-only body", listOf(true), writtenCcpaOnlyFlags())
         }
 
+    // MARK: - Per-category decision times (TRUST-3364)
+
+    @Test
+    fun `a change newer than every category is written through though a CCPA write moved updated_at`() =
+        runTest {
+            bindAndSync(record(marketing = true, updatedAt = now - 100))
+            now += 50
+            val changedAt = now
+            sut.savePreferences(choice(marketing = false)) {}
+            // Another device's CCPA-only write moved updated_at past the change; no category moved.
+            recordIs(record(marketing = true, updatedAt = changedAt + 30, decisionTsByCategory = categoryTimes(changedAt - 30)))
+
+            now += 500
+            sut.setUserIdentifier(user, apiKey)
+
+            assertEquals(false, writtenPreferences().single().cookieOptions["category_marketing"])
+            assertEquals(listOf(changedAt), writtenDecisionTs())
+            assertEquals(choice(marketing = false), storedPreferences)
+        }
+
+    @Test
+    fun `a category decided on the record after the change wins and is adopted with its own time`() =
+        runTest {
+            bindAndSync(record(marketing = true, updatedAt = now - 100))
+            now += 50
+            val changedAt = now
+            sut.savePreferences(choice(marketing = true, analytics = true)) {}
+            recordIs(
+                record(
+                    marketing = false,
+                    updatedAt = changedAt + 30,
+                    decisionTsByCategory = categoryTimes(changedAt - 30, marketing = changedAt + 20),
+                ),
+            )
+
+            now += 500
+            sut.setUserIdentifier(user, apiKey)
+
+            verifyNoWrite()
+            assertEquals(choice(marketing = false), storedPreferences)
+            assertEquals("the category time, not updated_at", changedAt + 20, storedDecisionTs)
+        }
+
+    @Test
+    fun `with no per-category times updated_at decides as before`() =
+        runTest {
+            bindAndSync(record(marketing = true, updatedAt = now - 100))
+            now += 50
+            val changedAt = now
+            sut.savePreferences(choice(marketing = true, analytics = true)) {}
+            recordIs(record(marketing = false, updatedAt = changedAt + 30))
+
+            now += 500
+            sut.setUserIdentifier(user, apiKey)
+
+            verifyNoWrite()
+            assertEquals(choice(marketing = false), storedPreferences)
+            assertEquals(changedAt + 30, storedDecisionTs)
+        }
+
+    @Test
+    fun `with a CCPA choice pending, a change older than updated_at is adopted and the choice flushed alone`() =
+        runTest {
+            bindAndSync(record(marketing = true, updatedAt = now - 100))
+            now += 50
+            val changedAt = now
+            sut.savePreferences(choice(marketing = false)) {}
+            // A CCPA choice made here that has not reached the record yet.
+            storedCcpaOptout = true
+            storedCcpaWritePending = true
+            storedCcpaDecisionTs = changedAt + 5
+            // Newer than every category, but another device's CCPA write at +30 is newer still: a
+            // write-through would carry the pending flag at the older category time and lose it.
+            recordIs(record(marketing = true, updatedAt = changedAt + 30, decisionTsByCategory = categoryTimes(changedAt - 30)))
+
+            now += 500
+            sut.setUserIdentifier(user, apiKey)
+
+            assertEquals("no category write", emptyMap<String, Boolean>(), writtenPreferences().single().cookieOptions)
+            assertEquals("the pending choice alone", listOf(true), writtenCcpaOnlyFlags())
+            assertEquals(listOf<Long?>(changedAt + 5), writtenDecisionTs())
+        }
+
+    @Test
+    fun `a login adopt records the record's category time`() =
+        runTest {
+            recordIs(record(marketing = true, updatedAt = now - 100, decisionTsByCategory = categoryTimes(now - 500, now - 400)))
+
+            sut.setUserIdentifier(user, apiKey)
+
+            verifyNoWrite()
+            assertEquals(now - 400, storedDecisionTs)
+        }
+
+    @Test
+    fun `the category time is the latest category's, else updated_at`() {
+        val json = Json { ignoreUnknownKeys = true }
+        fun categoryTime(map: String): Long? =
+            DecisionTime.ofCategories(
+                json.decodeFromString<UniversalConsentRecord>(
+                    """{"status":"found","updated_at":"2025-10-09T08:53:20Z",
+                    "consent_preferences":{"isCustomised":true,"cookieOptions":{"a":true,"b":false}},
+                    "decision_ts_by_category":$map}""",
+                ),
+            )
+        val updatedAt = 1_760_000_000L
+        assertEquals(1_700_000_200L, categoryTime("""{"a":1700000100,"b":1700000200.9}"""))
+        assertEquals("a category missing", updatedAt, categoryTime("""{"a":1700000100}"""))
+        assertEquals("not a number", updatedAt, categoryTime("""{"a":1700000100,"b":"soon"}"""))
+        assertEquals("negative", updatedAt, categoryTime("""{"a":1700000100,"b":-1}"""))
+        assertEquals("out of range", updatedAt, categoryTime("""{"a":1700000100,"b":1e300}"""))
+        assertEquals("not an object", updatedAt, categoryTime("[1]"))
+        assertEquals("null", updatedAt, categoryTime("null"))
+    }
+
     // MARK: - updated_at parsing
 
     @Test
@@ -428,6 +546,7 @@ class UniversalConsentDecisionTimeTests {
     private fun record(
         marketing: Boolean,
         updatedAt: Long?,
+        decisionTsByCategory: Map<String, Long>? = null,
     ): UniversalConsentRecord =
         UniversalConsentRecord(
             status = "found",
@@ -437,7 +556,15 @@ class UniversalConsentDecisionTimeTests {
                     cookieOptions = mapOf("category_essential" to true, "category_marketing" to marketing),
                 ),
             updatedAt = updatedAt?.let { iso(it) },
+            decisionTsByCategory =
+                decisionTsByCategory?.let { times -> JsonObject(times.mapValues { JsonPrimitive(it.value) }) },
         )
+
+    /** Every category of [record] decided at [others], marketing at [marketing]. */
+    private fun categoryTimes(
+        others: Long,
+        marketing: Long = others,
+    ): Map<String, Long> = mapOf("category_essential" to others, "category_marketing" to marketing)
 
     /** Unix seconds as the edge's `updated_at` (ISO-8601, whole seconds, UTC). */
     private fun iso(seconds: Long): String {
