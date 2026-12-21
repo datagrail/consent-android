@@ -416,6 +416,40 @@ class UniversalConsentDecisionTimeTests {
         }
 
     @Test
+    fun `with a CCPA choice pending, a change older than updated_at is adopted and the choice flushed alone`() =
+        runTest {
+            bindAndSync(record(marketing = true, updatedAt = now - 100))
+            now += 50
+            val changedAt = now
+            sut.savePreferences(choice(marketing = false)) {}
+            // A CCPA choice made here that has not reached the record yet.
+            storedCcpaOptout = true
+            storedCcpaWritePending = true
+            storedCcpaDecisionTs = changedAt + 5
+            // Newer than every category, but another device's CCPA write at +30 is newer still: a
+            // write-through would carry the pending flag at the older category time and lose it.
+            recordIs(record(marketing = true, updatedAt = changedAt + 30, decisionTsByCategory = categoryTimes(changedAt - 30)))
+
+            now += 500
+            sut.setUserIdentifier(user, apiKey)
+
+            assertEquals("no category write", emptyMap<String, Boolean>(), writtenPreferences().single().cookieOptions)
+            assertEquals("the pending choice alone", listOf(true), writtenCcpaOnlyFlags())
+            assertEquals(listOf<Long?>(changedAt + 5), writtenDecisionTs())
+        }
+
+    @Test
+    fun `a login adopt records the record's category time`() =
+        runTest {
+            recordIs(record(marketing = true, updatedAt = now - 100, decisionTsByCategory = categoryTimes(now - 500, now - 400)))
+
+            sut.setUserIdentifier(user, apiKey)
+
+            verifyNoWrite()
+            assertEquals(now - 400, storedDecisionTs)
+        }
+
+    @Test
     fun `the category time is the latest category's, else updated_at`() {
         val json = Json { ignoreUnknownKeys = true }
         fun categoryTime(map: String): Long? =

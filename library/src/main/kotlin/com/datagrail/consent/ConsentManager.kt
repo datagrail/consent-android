@@ -841,7 +841,10 @@ internal class ConsentManager(
                         // than the record's older view.
                         keepsLocal = { record ->
                             resyncChoice != null &&
-                                (record.consentPreferences == null || isNewerThanRecord(localDecisionTs, record))
+                                (
+                                    record.consentPreferences == null ||
+                                        isNewerThanRecord(localDecisionTs, record, config)
+                                )
                         },
                         opGeneration = opGeneration,
                         ccpaRevision = ccpaRevisionAtEntry,
@@ -1190,8 +1193,9 @@ internal class ConsentManager(
     private fun storedCcpaDecisionTs(): Long? = DecisionTime.stored(storage.loadCcpaDecisionTs(), nowSeconds())
 
     /**
-     * The decision time an adopt of [record]'s choice is stored with: the record's `updated_at`, or
-     * unknown (null) when it has no usable one. Never "now", which would let this device's next
+     * The decision time an adopt of [record]'s CCPA flag is stored with, and the bound a pending
+     * CCPA choice is checked against: the record's `updated_at`, or unknown (null) when it has no
+     * usable one. Never "now", which would let this device's next
      * re-sync out-rank a newer choice made elsewhere.
      */
     private fun recordDecisionTs(record: UniversalConsentRecord): Long? = DecisionTime.ofRecord(record.updatedAt)
@@ -1216,9 +1220,18 @@ internal class ConsentManager(
     private fun isNewerThanRecord(
         localDecisionTs: Long?,
         record: UniversalConsentRecord,
+        config: ConsentConfig,
     ): Boolean {
         val local = localDecisionTs ?: return false
-        return categoryDecisionTs(record)?.let { local > it } == true
+        if (categoryDecisionTs(record)?.let { local > it } != true) return false
+        // A pending CCPA choice rides the write-through at the categories' time. Older than the
+        // record's own CCPA decision, the edge would keep the record's flag while the pending marker
+        // clears, and the next re-sync would adopt it over the user's choice. So with one pending the
+        // change must also be newer than `updated_at`, the old bound (TRUST-3364 review).
+        // shortcut: such a change is adopted over, as before TRUST-3364; send the pending choice in
+        // its own CCPA-only write instead if that case matters.
+        val ridesPendingCcpa = syncsCcpaOptout(config) && storage.loadCcpaWritePending()
+        return !ridesPendingCcpa || recordDecisionTs(record)?.let { local > it } == true
     }
 
     /**

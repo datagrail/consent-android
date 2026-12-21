@@ -209,7 +209,8 @@ object SignalReconciliation {
  * time instead would let a stale device's re-sync out-rank a newer revocation made on another device
  * (sign-off scenario P0-06), so the SDK records the real time of every choice next to it, sends it
  * as the write's `decision_ts`, and on a re-sync writes a local change through only when it is
- * strictly newer than the record's `updated_at` (the latest decision across all its categories).
+ * strictly newer than the record's latest category decision ([ofCategories], TRUST-3364; its
+ * `updated_at` from an older edge).
  *
  * Clock skew: decision times from different devices are compared as-is. The monotonic [next] is the
  * only protection, so skew between devices (up to roughly the edge's own 300 s clamp) can still
@@ -288,6 +289,9 @@ internal object DecisionTime {
      * ([ofRecord]) when the map is absent (an older edge) or not an object, the record carries no
      * category, or any category has no usable number in it.
      */
+    /** Far past any real decision time (year 33658), well inside Long. */
+    private const val MAX_CATEGORY_SECONDS = 1e15
+
     fun ofCategories(record: UniversalConsentRecord): Long? {
         val fallback = ofRecord(record.updatedAt)
         val byCategory = record.decisionTsByCategory as? JsonObject ?: return fallback
@@ -295,9 +299,10 @@ internal object DecisionTime {
         if (keys.isEmpty()) return fallback
         return keys.maxOf { key ->
             val value = byCategory[key] as? JsonPrimitive
-            // A time out of Long range would not convert, so it counts as unusable too.
+            // An absurd time (beyond MAX_CATEGORY_SECONDS) would out-rank every later choice, so it
+            // counts as unusable too.
             val seconds = value?.takeIf { !it.isString }?.doubleOrNull
-            if (seconds == null || seconds < 0 || seconds >= 1e15) return fallback
+            if (seconds == null || !seconds.isFinite() || seconds < 0 || seconds >= MAX_CATEGORY_SECONDS) return fallback
             seconds.toLong()
         }
     }
