@@ -281,6 +281,9 @@ internal object DecisionTime {
         return (utcSeconds - offsetSeconds).takeIf { it >= 0 }
     }
 
+    /** Far past any real decision time (year 33658), well inside Long. */
+    private const val MAX_CATEGORY_SECONDS = 1e15
+
     /**
      * When [record]'s categories were last decided, as unix seconds (TRUST-3364): the latest
      * `decision_ts_by_category` time over the categories the record carries. A CCPA-only write moves
@@ -289,9 +292,6 @@ internal object DecisionTime {
      * ([ofRecord]) when the map is absent (an older edge) or not an object, the record carries no
      * category, or any category has no usable number in it.
      */
-    /** Far past any real decision time (year 33658), well inside Long. */
-    private const val MAX_CATEGORY_SECONDS = 1e15
-
     fun ofCategories(record: UniversalConsentRecord): Long? {
         val fallback = ofRecord(record.updatedAt)
         val byCategory = record.decisionTsByCategory as? JsonObject ?: return fallback
