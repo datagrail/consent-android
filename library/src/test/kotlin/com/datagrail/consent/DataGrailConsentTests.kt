@@ -160,9 +160,7 @@ class DataGrailConsentTests {
         } finally {
             release.countDown()
             sut.managerFactory = defaultFactory
-            for (field in listOf("manager", "configUrl", "appContext")) {
-                DataGrailConsent::class.java.getDeclaredField(field).apply { isAccessible = true }.set(sut, null)
-            }
+            clearCommittedInit()
         }
     }
 
@@ -222,9 +220,14 @@ class DataGrailConsentTests {
             sut.managerFactory = defaultFactory
             // This init committed its manager to the shared singleton, and reset() keeps it; later
             // tests expect an uninitialized SDK.
-            for (field in listOf("manager", "configUrl", "appContext")) {
-                DataGrailConsent::class.java.getDeclaredField(field).apply { isAccessible = true }.set(sut, null)
-            }
+            clearCommittedInit()
+        }
+    }
+
+    /** Clears what a committed init left on the shared singleton; reset() keeps it. */
+    private fun clearCommittedInit() {
+        for (field in listOf("manager", "configUrl", "appContext")) {
+            DataGrailConsent::class.java.getDeclaredField(field).apply { isAccessible = true }.set(sut, null)
         }
     }
 
@@ -341,10 +344,12 @@ class DataGrailConsentTests {
     // MARK: - API host (TRUST-3290)
 
     // Every API call, X-DG-Api-Key included, goes to the configUrl host. A config privacyDomain on
-    // another host (one forged config fetch) must not redirect it. ConsentService's own half of the
-    // rule is in UniversalConsentTest.
+    // another host (one forged config fetch) must not redirect it. This test pins only the host the
+    // init gives the services (the factory runs before the config loads, so the forged config cannot
+    // reach it here). The other half, that ConsentService ignores config.privacyDomain, is in
+    // UniversalConsentTest.
     @Test
-    fun `the API host is the configUrl host, never the fetched config's privacyDomain`() {
+    fun `initialize gives the services the configUrl host`() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         val done = java.util.concurrent.CountDownLatch(1)
         val storage = mock<ConsentStorage>()
@@ -372,9 +377,7 @@ class DataGrailConsentTests {
             assertEquals("api.consentjs.datagrail.io", apiHost)
         } finally {
             sut.managerFactory = defaultFactory
-            for (field in listOf("manager", "configUrl", "appContext")) {
-                DataGrailConsent::class.java.getDeclaredField(field).apply { isAccessible = true }.set(sut, null)
-            }
+            clearCommittedInit()
         }
     }
 
