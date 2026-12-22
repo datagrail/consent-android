@@ -6,6 +6,7 @@ import com.datagrail.consent.network.ConsentService
 import com.datagrail.consent.storage.ConsentStorage
 import com.datagrail.consent.storage.UniversalConsentSyncState
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -415,28 +416,75 @@ class UniversalConsentResyncTests {
             verifyNoWrite()
         }
 
+    /**
+     * TRUST-3387 (decision 2026-12-07, option A): while bound to user A, a standalone rehydrate of
+     * user B is rejected and changes nothing, so A's next write never carries B's choice.
+     */
     @Test
-    fun `standalone rehydrate for another identity clears the sync state`() =
+    fun `standalone rehydrate for another identity while bound is rejected and changes nothing`() =
         runTest {
             recordIs(record(marketing = true))
             sut.setUserIdentifier(userA, apiKey)
+            val preferencesBefore = storedPreferences
+            val syncStateBefore = requireNotNull(storedSyncState)
 
-            assertTrue(sut.rehydrateFromUniversalConsent(userB, apiKey))
+            recordIs(record(marketing = false).copy(ccpaOptout = true))
+            clearInvocations(mockConsentService)
+            assertRejectedAsBoundToAnotherIdentity(runCatching { sut.rehydrateFromUniversalConsent(userB, apiKey) })
 
-            assertNull("the stored view is no longer what user A's sync left", storedSyncState)
+            verify(mockConsentService, never()).getUniversalConsent(any(), any(), any())
+            assertEquals("local state is unchanged", preferencesBefore, storedPreferences)
+            assertEquals("user A's sync state is unchanged", syncStateBefore, storedSyncState)
             assertEquals(hashFor(userA), storedBoundHash)
+            assertFalse("user B's opt-out is not user A's", sut.getCcpaOptout())
+
+            sut.setCcpaOptout(true)
+            assertEquals(
+                "one CCPA-only write: user B's categories never reach user A's record",
+                emptyMap<String, Boolean>(),
+                writtenPreferences().single().cookieOptions,
+            )
         }
 
     @Test
-    fun `standalone rehydrate for another identity does not adopt its CCPA flag`() =
+    fun `bind to another identity during a standalone rehydrate persists nothing`() =
+        runTest {
+            val readGate = holdTheRead(record(marketing = true).copy(ccpaOptout = true))
+            val rehydrate = async { runCatching { sut.rehydrateFromUniversalConsent(userB, apiKey) } }
+            testScheduler.runCurrent()
+            storedBoundHash = hashFor(userA)
+            readGate.complete(Unit)
+
+            assertRejectedAsBoundToAnotherIdentity(rehydrate.await())
+            assertNull("user B's view is not stored", storedPreferences)
+            assertNull(storedSyncState)
+            assertFalse(sut.getCcpaOptout())
+        }
+
+    @Test
+    fun `bind to another identity during a standalone rehydrate that misses fails`() =
+        runTest {
+            val readGate = holdTheRead(null)
+            val rehydrate = async { runCatching { sut.rehydrateFromUniversalConsent(userB, apiKey) } }
+            testScheduler.runCurrent()
+            storedBoundHash = hashFor(userA)
+            readGate.complete(Unit)
+
+            assertRejectedAsBoundToAnotherIdentity(rehydrate.await())
+        }
+
+    @Test
+    fun `standalone rehydrate for another identity after logout works`() =
         runTest {
             recordIs(record(marketing = true))
             sut.setUserIdentifier(userA, apiKey)
+            sut.clearUserIdentifier()
 
-            recordIs(record(marketing = true).copy(ccpaOptout = true))
+            recordIs(record(marketing = false))
             assertTrue(sut.rehydrateFromUniversalConsent(userB, apiKey))
 
-            assertFalse("user B's opt-out is not user A's", sut.getCcpaOptout())
+            assertEquals("user B's record is applied", choice(marketing = false), storedPreferences)
+            assertNull(storedBoundHash)
         }
 
     @Test
@@ -593,6 +641,12 @@ class UniversalConsentResyncTests {
         }
 
     // MARK: - Helpers
+
+    private fun assertRejectedAsBoundToAnotherIdentity(outcome: Result<Boolean>) {
+        val error = outcome.exceptionOrNull()
+        assertTrue("expected a ValidationError, got $outcome", error is ConsentException.ValidationError)
+        assertTrue(error?.message.orEmpty(), error?.message.orEmpty().contains("bound to another identity"))
+    }
 
     /** Build a fresh manager over the same storage, as a process restart does. */
     private fun relaunch() {

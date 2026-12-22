@@ -403,8 +403,12 @@ internal class ConsentManager(
      * the same way a [setUserIdentifier] adopt updates it: the stored view becomes what the last sync
      * left, and the record's RAW choice what the record holds. So a later re-sync or [setCcpaOptout]
      * never mistakes the GPC/ad-tracking/`ccpa_optout`-suppressed view this stores for a user change
-     * and writes it over the user's cross-device opt-ins. For any other identity the sync state is
+     * and writes it over the user's cross-device opt-ins. On an unbound device the sync state is
      * cleared. A setter call made during the read is newer than the record and is kept.
+     *
+     * While the device is bound to a DIFFERENT identity this throws [ConsentException.ValidationError]
+     * and changes nothing (TRUST-3387): call `clearUserIdentifier()` or [setUserIdentifier] first, or
+     * use [fetchUniversalConsent] to read another identity without touching local state.
      *
      * @param trackingSignal This device's live signal. Read from the OS by the caller (the public
      *   API does this for you) so this method never blocks on a binder call.
@@ -422,6 +426,7 @@ internal class ConsentManager(
         val ccpaRevision = ccpaChoiceRevision.get()
         val config = requireUniversalConsentReady()
         val resolvedApiKey = resolveUniversalConsentApiKey(config, apiKey)
+        requireNotBoundToAnotherIdentity(userHashOrNull(config, identifier))
         return rehydrate(
             identifier,
             resolvedApiKey,
@@ -485,9 +490,14 @@ internal class ConsentManager(
         // Goes to the service directly rather than through fetchUniversalConsent, which returns an
         // already-reconciled record. Both views are needed here: the reconciled one to persist
         // locally, the raw one to hand back for the write.
-        val record = consentService.getUniversalConsent(config, identifier, apiKey) ?: return null
+        val record = consentService.getUniversalConsent(config, identifier, apiKey)
         // Superseded by a logout/reset during the read: persist nothing for the identity just left.
         if (opGeneration != null && identityOperationGeneration.get() != opGeneration) return null
+        // A bind to another identity can land during the read: the standalone call then fails
+        // whatever the record holds, a miss included (TRUST-3387; re-checked under the lock below).
+        val standaloneUserHash = if (recordsSyncState) userHashOrNull(config, identifier) else null
+        if (recordsSyncState) requireNotBoundToAnotherIdentity(standaloneUserHash)
+        if (record == null) return null
         val keptLocal = keepsLocal(record)
         // ABSENT consent_preferences is signal-only, a miss. A PRESENT block is an answered choice
         // even when its cookieOptions map is empty (essential-only): TRUST-2961 — only a null block,
@@ -514,19 +524,17 @@ internal class ConsentManager(
         // write), or one made during this read, is newer than the record's value and is kept.
         // Checked and adopted under the lock a setter call holds, so a setter that has stored its flag
         // but not yet bumped the revision cannot have that flag overwritten here.
-        // A standalone rehydrate may read an identity the device is not bound to; that identity's flag
-        // would otherwise be sent by the bound identity's next write. (A re-sync is bound by definition.)
-        val standaloneUserHash = if (recordsSyncState) userHashOrNull(config, identifier) else null
+        // A standalone rehydrate of an identity the device is not bound to is rejected (TRUST-3387):
+        // checked before the read, after it, and again here under the lock.
         synchronized(localChoiceLock) {
+            if (recordsSyncState) requireNotBoundToAnotherIdentity(standaloneUserHash)
             val keepsLocalCcpa =
                 storage.loadCcpaWritePending() || (ccpaRevision != null && ccpaChoiceRevision.get() != ccpaRevision)
-            val boundHash = storage.loadBoundUserHash()
-            val readsBoundOrUnbound = !recordsSyncState || boundHash == null || boundHash == standaloneUserHash
             // Also when the categories were kept local (keptLocal): the CCPA flag is its own register,
             // and a re-sync that writes a category change through must not carry this device's stale
             // flag over a newer CCPA choice made elsewhere (lucasv-dg, #74). Only a pending local CCPA
             // choice keeps the local flag.
-            if (!keepsLocalCcpa && readsBoundOrUnbound && config.universalConsent?.syncOptout == true) {
+            if (!keepsLocalCcpa && config.universalConsent?.syncOptout == true) {
                 // Adopted with the record's time, as a category adopt is, so the next toggle here is
                 // stamped strictly after it (a tie keeps an opt-out).
                 storage.saveCcpaChoice(record.ccpaOptout, recordDecisionTs(record))
@@ -553,6 +561,7 @@ internal class ConsentManager(
             )
         val saveRevision =
             synchronized(localChoiceLock) {
+                if (recordsSyncState) requireNotBoundToAnotherIdentity(standaloneUserHash)
                 // The adopted choice was made when the record says, not now (TRUST-3224).
                 storage.savePreferences(effective, recordDecisionTs(record))
                 // Stamp the version of the config snapshot this request was validated against — not a
@@ -574,8 +583,9 @@ internal class ConsentManager(
      * The standalone rehydrate of the identity hashed to [userHash] (null when it could not be
      * hashed) just stored [syncedLocal], the reconciled view of a record whose RAW choice is
      * [syncedRaw]. For the bound identity that is exactly what an adopt by a sync leaves,
-     * so it is recorded the same way; otherwise the stored view no longer describes the bound
-     * identity's last sync, so its state is dropped. Runs under [localChoiceLock].
+     * so it is recorded the same way. On an unbound device there is no last sync to describe, so the
+     * state is dropped. A different bound identity never gets here ([requireNotBoundToAnotherIdentity]).
+     * Runs under [localChoiceLock].
      */
     private fun recordStandaloneSyncState(
         userHash: String?,
@@ -586,6 +596,21 @@ internal class ConsentManager(
             storage.saveSyncState(UniversalConsentSyncState(userHash, syncedLocal, syncedRaw))
         } else {
             storage.clearSyncState()
+        }
+    }
+
+    /**
+     * Throws [ConsentException.ValidationError] when the device is bound to an identity other than
+     * [userHash] (TRUST-3387, decided 2026-12-07: a standalone rehydrate of another identity while
+     * bound is not supported). Passes when bound to [userHash], unbound, or [userHash] is null (the
+     * read rejects an identifier it cannot hash on its own).
+     */
+    private fun requireNotBoundToAnotherIdentity(userHash: String?) {
+        val boundHash = storage.loadBoundUserHash()
+        if (userHash != null && boundHash != null && boundHash != userHash) {
+            throw ConsentException.ValidationError(
+                "the device is bound to another identity; call clearUserIdentifier() or setUserIdentifier() first",
+            )
         }
     }
 

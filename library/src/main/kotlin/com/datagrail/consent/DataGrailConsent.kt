@@ -1186,6 +1186,10 @@ class DataGrailConsent private constructor() {
      * does, so a later re-sync or [setCcpaOptout] never writes the GPC/ad-tracking-suppressed view
      * over the user's cross-device opt-ins.
      *
+     * While signed in as a DIFFERENT user, the call fails with [ConsentException.ValidationError] and
+     * changes nothing (TRUST-3387). Call [clearUserIdentifier] or [setUserIdentifier] first, or use
+     * [fetchUniversalConsent] to read another user's record without touching local state.
+     *
      * The returned flag reports whether CATEGORY preferences were rehydrated. A found record that
      * carries no category choice (a signal-only record, e.g. a `ccpa_optout` set on the web before
      * any category was chosen) returns false — the banner must still show, as no categories were
