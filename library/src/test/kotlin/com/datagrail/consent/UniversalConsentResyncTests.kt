@@ -462,6 +462,18 @@ class UniversalConsentResyncTests {
         }
 
     @Test
+    fun `bind to another identity during a standalone rehydrate that misses fails`() =
+        runTest {
+            val readGate = holdTheRead(null)
+            val rehydrate = async { runCatching { sut.rehydrateFromUniversalConsent(userB, apiKey) } }
+            testScheduler.runCurrent()
+            storedBoundHash = hashFor(userA)
+            readGate.complete(Unit)
+
+            assertRejectedAsBoundToAnotherIdentity(rehydrate.await())
+        }
+
+    @Test
     fun `standalone rehydrate for another identity after logout works`() =
         runTest {
             recordIs(record(marketing = true))

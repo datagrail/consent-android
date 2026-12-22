@@ -490,9 +490,14 @@ internal class ConsentManager(
         // Goes to the service directly rather than through fetchUniversalConsent, which returns an
         // already-reconciled record. Both views are needed here: the reconciled one to persist
         // locally, the raw one to hand back for the write.
-        val record = consentService.getUniversalConsent(config, identifier, apiKey) ?: return null
+        val record = consentService.getUniversalConsent(config, identifier, apiKey)
         // Superseded by a logout/reset during the read: persist nothing for the identity just left.
         if (opGeneration != null && identityOperationGeneration.get() != opGeneration) return null
+        // A bind to another identity can land during the read: the standalone call then fails
+        // whatever the record holds, a miss included (TRUST-3387; re-checked under the lock below).
+        val standaloneUserHash = if (recordsSyncState) userHashOrNull(config, identifier) else null
+        if (recordsSyncState) requireNotBoundToAnotherIdentity(standaloneUserHash)
+        if (record == null) return null
         val keptLocal = keepsLocal(record)
         // ABSENT consent_preferences is signal-only, a miss. A PRESENT block is an answered choice
         // even when its cookieOptions map is empty (essential-only): TRUST-2961 — only a null block,
@@ -520,8 +525,7 @@ internal class ConsentManager(
         // Checked and adopted under the lock a setter call holds, so a setter that has stored its flag
         // but not yet bumped the revision cannot have that flag overwritten here.
         // A standalone rehydrate of an identity the device is not bound to is rejected (TRUST-3387):
-        // checked before the read, and again here for a bind that landed during it.
-        val standaloneUserHash = if (recordsSyncState) userHashOrNull(config, identifier) else null
+        // checked before the read, after it, and again here under the lock.
         synchronized(localChoiceLock) {
             if (recordsSyncState) requireNotBoundToAnotherIdentity(standaloneUserHash)
             val keepsLocalCcpa =
